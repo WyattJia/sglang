@@ -143,6 +143,12 @@ class SchedulerProfilerManager:
         if act_err is not None:
             return ProfileReqOutput(success=False, message=act_err)
 
+        if profile_by_stage and (num_steps is None or num_steps <= 0):
+            return ProfileReqOutput(
+                success=False,
+                message="profile_by_stage=True requires a positive num_steps.",
+            )
+
         self.profile_by_stage = profile_by_stage
         self.merge_profiles = merge_profiles
         self.torch_profiler_output_dir = Path(output_dir).expanduser()
@@ -383,8 +389,10 @@ class SchedulerProfilerManager:
         self, stage: Optional[ForwardMode] = None
     ) -> ProfileReqOutput | None:
         if envs.SGLANG_PROFILE_V2.get():
-            self._apply_detailed_annotations(False)
-            return self._profile_manager.manual_stop()
+            res = self._profile_manager.manual_stop()
+            if res.success:
+                self._apply_detailed_annotations(False)
+            return res
 
         if not self.profile_in_progress:
             return ProfileReqOutput(
@@ -392,7 +400,8 @@ class SchedulerProfilerManager:
                 message="Profiling is not in progress. Call /start_profile first.",
             )
 
-        self.torch_profiler_output_dir.mkdir(parents=True, exist_ok=True)
+        if self.cupti_hes_collector is None:
+            self.torch_profiler_output_dir.mkdir(parents=True, exist_ok=True)
 
         if self.profile_prefix:
             stage_prefix = self.profile_prefix + "-"
@@ -460,6 +469,8 @@ class SchedulerProfilerManager:
                 self.cupti_hes_collector = None
             torch.distributed.barrier(self.dp_tp_cpu_group)
             hes_errors = self._gather_rank_errors(local_err)
+            if self.profiler_activities and "MEM" in self.profiler_activities:
+                self.torch_profiler_output_dir.mkdir(parents=True, exist_ok=True)
 
         if self.rpd_profiler is not None:
             self.rpd_profiler.rangePop()

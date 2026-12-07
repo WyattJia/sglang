@@ -896,7 +896,8 @@ class CuptiHesCollector:
                 )
             self._status = st
             backend.start(max_records=max_records, buffer_size_bytes=buffer_size_bytes)
-            self._next_step_id = 0
+            # Keep _next_step_id monotonic across capture windows so a delayed
+            # push from a previous window can never collide with a new window's ID.
             self._step_names = {}
             self._active = True
             _HES_CAPTURE_ACTIVE = True
@@ -908,13 +909,13 @@ class CuptiHesCollector:
             yield
             return
         with self._lock:
-            if not self._active:
+            if not self._active or self._backend is None:
                 yield
                 return
             self._next_step_id += 1
             step_id = self._next_step_id
             self._step_names[step_id] = step_name
-        pushed = self._backend.push_step(step_id) == 0
+            pushed = self._backend.push_step(step_id) == 0
         try:
             yield step_id
         finally:
@@ -1036,7 +1037,7 @@ def validate_cupti_hes_activities(
 ) -> Optional[str]:
     """Validate CUPTI_HES activity constraints; return error message or None."""
     acts = set(activities)
-    torch_gpu_acts = {"GPU", "MLU"}
+    torch_gpu_acts = {"GPU", "MLU", "XPU"}
     if out_of_tree_activity:
         torch_gpu_acts.add(out_of_tree_activity)
     torch_all_acts = torch_gpu_acts | {"CPU"}

@@ -44,7 +44,11 @@ from typing import (
 # import time and could initialize a CUDA context.
 from sglang.srt.environ import envs as _early_envs  # isort: skip
 
-if _early_envs.SGLANG_CUPTI_HES.get() and _mp.current_process().name != "MainProcess":
+if _early_envs.SGLANG_CUPTI_HES.get() and (
+    _mp.current_process().name != "MainProcess"
+    or "RAY_RAYLET_PID" in os.environ
+    or (bool(sys.argv) and "default_worker" in sys.argv[0])
+):
     from sglang.srt.observability.cupti_hes import (
         arm_cupti_hes_early as _arm_cupti_hes_early,
     )

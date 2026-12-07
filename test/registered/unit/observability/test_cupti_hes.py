@@ -310,17 +310,17 @@ class TestCuptiHesCollectorAndProfilerHooks(unittest.TestCase):
                     cycle,
                     2000,
                     3000,
-                    step_id=1,
+                    step_id=cycle,
                     graph_id=1 if cycle == 2 else 0,
                 )
             ]
             collector.start()
             with collector.step_scope(f"step[DECODE bs={cycle}]") as sid:
-                self.assertEqual(sid, 1)
+                self.assertEqual(sid, cycle)
             snap = collector.stop(sync_cuda=False)
             self.assertTrue(snap.hes_enabled)
-            self.assertEqual(hes_backend.pushed_steps, [1])
-            self.assertEqual(hes_backend.popped_steps, [1])
+            self.assertEqual(hes_backend.pushed_steps, [cycle])
+            self.assertEqual(hes_backend.popped_steps, [cycle])
             summary = summarize_hes_snapshot(snap)
             self.assertEqual(summary["matched_kernels"], 1)
             self.assertEqual(summary["steps"][0]["name"], f"step[DECODE bs={cycle}]")
@@ -504,13 +504,13 @@ class TestCuptiHesCollectorAndProfilerHooks(unittest.TestCase):
         snap = collector.stop(sync_cuda=False)
         self.assertEqual(snap.step_names, {1: "step[PREFILL bs=1]"})
 
-        # 3. Concurrent stop inside step_scope still pops the pushed external ID.
+        # 3. Concurrent stop inside step_scope still pops monotonic external ID.
         collector.start(request_hes=True, allow_fallback=False)
         with collector.step_scope("step[DECODE bs=2]") as sid2:
-            self.assertEqual(sid2, 1)
+            self.assertEqual(sid2, 2)
             collector.stop(sync_cuda=False)
-        self.assertEqual(backend.pushed_steps, [1])
-        self.assertEqual(backend.popped_steps, [1])
+        self.assertEqual(backend.pushed_steps, [2])
+        self.assertEqual(backend.popped_steps, [2])
 
     def test_sync_cuda_error_marks_snapshot_incomplete(self):
         backend = _FakeCuptiBackend(hes_supported=True)
@@ -673,7 +673,132 @@ class TestCuptiHesCollectorAndProfilerHooks(unittest.TestCase):
         ):
             prof.start()
             prof.stop()
+        # Collector MUST be stopped even when mkdir fails so later cycles work.
+        self.assertFalse(collector.active)
         barrier.assert_called_once_with(None)
+
+    def test_v1_v2_edge_guards_rollback_and_dp_multi_reply(self):
+        import asyncio
+
+        ranks = SimpleNamespace(tp_rank=0, num_dp_ranks=1, pp_size=1, moe_ep_size=1)
+        device = SimpleNamespace(gpu_id=0, base_gpu_id=0)
+
+        # 1. CUPTI_HES + XPU is rejected.
+        self.assertIsNotNone(
+            cupti_hes.validate_cupti_hes_activities(["CUPTI_HES", "XPU"])
+        )
+
+        # 2. profile_by_stage=True with num_steps=None is rejected in V1 & V2.
+        manager = SchedulerProfilerManager.__new__(SchedulerProfilerManager)
+        manager.profile_in_progress = False
+        manager.cupti_hes_collector = None
+        manager.torch_profiler = None
+        manager.rpd_profiler = None
+        manager.rpd_profile_path = None
+        manager.dp_tp_cpu_group = None
+        manager.merge_profiles = False
+        manager.detailed_annotations = False
+        with envs.SGLANG_PROFILE_V2.override(False):
+            v1_no_steps = manager._init_profile(
+                "/tmp", None, None, ["CUPTI_HES"], False, False, True, "no-steps"
+            )
+            self.assertFalse(v1_no_steps.success)
+
+        with patch(
+            "sglang.srt.observability.profile_utils.get_device", return_value=device
+        ):
+            pm = profile_utils.ProfileManager(cpu_group=None)
+        v2_no_steps = pm.configure(
+            output_dir="/tmp",
+            start_step=None,
+            num_steps=None,
+            activities=["CUPTI_HES"],
+            with_stack=False,
+            record_shapes=False,
+            profile_by_stage=True,
+            profile_id="no-steps-v2",
+            merge_profiles=False,
+            profile_prefix="",
+        )
+        self.assertFalse(v2_no_steps.success)
+
+        # 3. V1 stop when mkdir fails STILL stops collector and hits barrier.
+        backend = _FakeCuptiBackend(hes_supported=True)
+        collector = CuptiHesCollector(backend=backend)
+        collector.arm(request_hes=True, allow_fallback=False)
+        manager.torch_profiler_output_dir = Path("/tmp/unused-v1")
+        manager.torch_profiler_with_stack = False
+        manager.torch_profiler_record_shapes = False
+        manager.profile_prefix = ""
+        manager.profile_id = "v1-mkdir-fail"
+        manager.profiler_activities = ["CUPTI_HES"]
+        module = "sglang.srt.managers.scheduler_components.profiler_manager"
+        with (
+            patch.object(cupti_hes, "get_cupti_hes_collector", return_value=collector),
+            patch(module + ".get_parallel", return_value=ranks),
+            patch(module + ".torch.distributed.barrier") as barrier,
+            patch.object(Path, "mkdir", side_effect=OSError("read-only fs")),
+            envs.SGLANG_PROFILE_V2.override(False),
+        ):
+            self.assertTrue(manager._start_profile().success)
+            res = manager._stop_profile()
+            self.assertFalse(res.success)
+            self.assertFalse(collector.active)
+            barrier.assert_called_once_with(None)
+
+        # 4. V2 _ProfilerList rolls back CUPTI_HES if a sibling profiler fails start.
+        hes_prof = profile_utils._ProfilerCuptiHes(
+            output_dir="/tmp",
+            output_prefix="",
+            output_suffix="",
+            profile_id="rollback",
+            cpu_group=None,
+            first_rank_in_node=True,
+        )
+
+        class _FailingInner(profile_utils._ProfilerBase):
+            def start(self):
+                raise RuntimeError("mem start failed")
+
+            def stop(self):
+                pass
+
+        plist = profile_utils._ProfilerList([hes_prof, _FailingInner()])
+        with (
+            patch.object(cupti_hes, "get_cupti_hes_collector", return_value=collector),
+            patch(
+                "sglang.srt.observability.profile_utils.get_parallel",
+                return_value=ranks,
+            ),
+        ):
+            with self.assertRaises(RuntimeError):
+                plist.start()
+        self.assertFalse(collector.active)
+
+        # 5. V2 manual_stop failure must NOT clear detailed annotations.
+        manager._profile_manager = pm
+        with (
+            envs.SGLANG_PROFILE_V2.override(True),
+            patch.object(manager, "_apply_detailed_annotations") as apply_ann,
+        ):
+            res_manual = manager._stop_profile()
+            self.assertFalse(res_manual.success)
+            apply_ann.assert_not_called()
+
+        # 6. TokenizerControlMixin._execute_profile checks ALL DP replies.
+        from sglang.srt.managers.io_struct import ProfileReq, ProfileReqOutput
+        from sglang.srt.managers.tokenizer_control_mixin import TokenizerControlMixin
+
+        async def _fake_comm(_req):
+            return [
+                ProfileReqOutput(success=True, message="Succeeded"),
+                ProfileReqOutput(success=False, message="DP1 HES failed"),
+            ]
+
+        fake_tm = SimpleNamespace(profile_communicator=_fake_comm)
+        with self.assertRaises(RuntimeError) as ctx:
+            asyncio.run(TokenizerControlMixin._execute_profile(fake_tm, ProfileReq()))
+        self.assertIn("DP1 HES failed", str(ctx.exception))
 
 
 if __name__ == "__main__":

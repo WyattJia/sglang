@@ -300,6 +300,11 @@ class ServerArgs:
 
             # Validate resolved arguments and checkpoint-derived constraints.
             cfg = resolving_view(self)
+            if cfg.enable_profile_cuda_graph and envs.SGLANG_CUPTI_HES.get():
+                raise ValueError(
+                    "--enable-profile-cuda-graph conflicts with SGLANG_CUPTI_HES=1 "
+                    "(CUPTI allows only one subscriber per process)."
+                )
             if (
                 cfg.device == "mps"
                 and not use_mlx()

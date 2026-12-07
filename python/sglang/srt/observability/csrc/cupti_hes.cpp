@@ -379,30 +379,35 @@ int sglang_cupti_hes_arm(
       }
       detail = "fallback_ordinary: cuda context already exists";
     } else {
-#if defined(CUPTI_API_VERSION) && CUPTI_API_VERSION >= 130000
-      cupti_rc = cuptiActivityEnableHWTrace(1);
-      g_last_cupti_status = static_cast<int32_t>(cupti_rc);
-      if (cupti_rc == CUPTI_SUCCESS) {
-        hes_ok = true;
-        mode = "hes";
-        detail = "ok";
-      } else if (allow_fallback) {
-        detail = "fallback_ordinary: cuptiActivityEnableHWTrace failed: " +
-                 cupti_error_str(cupti_rc);
-      } else {
-        g_detail = "cuptiActivityEnableHWTrace failed: " +
+      using EnableHWTraceFn = CUptiResult (*)(uint8_t);
+      auto* enable_hw_trace = reinterpret_cast<EnableHWTraceFn>(
+          dlsym(RTLD_DEFAULT, "cuptiActivityEnableHWTrace"));
+      if (enable_hw_trace != nullptr) {
+        cupti_rc = enable_hw_trace(1);
+        g_last_cupti_status = static_cast<int32_t>(cupti_rc);
+        if (cupti_rc == CUPTI_SUCCESS) {
+          hes_ok = true;
+          mode = "hes";
+          detail = "ok";
+        } else if (allow_fallback) {
+          detail = "fallback_ordinary: cuptiActivityEnableHWTrace failed: " +
                    cupti_error_str(cupti_rc);
-        fill_status(out_status);
-        return -7;
+        } else {
+          g_detail = "cuptiActivityEnableHWTrace failed: " +
+                     cupti_error_str(cupti_rc);
+          fill_status(out_status);
+          return -7;
+        }
+      } else {
+        if (!allow_fallback) {
+          g_detail =
+              "Loaded libcupti does not export cuptiActivityEnableHWTrace "
+              "(requires CUDA 12.8+ CUPTI)";
+          fill_status(out_status);
+          return -8;
+        }
+        detail = "fallback_ordinary: libcupti lacks cuptiActivityEnableHWTrace";
       }
-#else
-      if (!allow_fallback) {
-        g_detail = "CUPTI header version does not support cuptiActivityEnableHWTrace";
-        fill_status(out_status);
-        return -8;
-      }
-      detail = "fallback_ordinary: cupti header lacks HWTrace";
-#endif
     }
   }
 

@@ -111,6 +111,11 @@ class ProfileManager:
                 success=False,
                 message="Profile V2 currently requires profile_by_stage=True.",
             )
+        if num_steps is None or num_steps <= 0:
+            return ProfileReqOutput(
+                success=False,
+                message="Profile V2 with profile_by_stage=True requires a positive num_steps.",
+            )
         if merge_profiles:
             return ProfileReqOutput(
                 success=False,
@@ -369,8 +374,26 @@ class _ProfilerList(_ProfilerBase):
         self.inners = inners
 
     def start(self):
-        for inner in self.inners:
-            inner.start()
+        started: List[_ProfilerBase] = []
+        try:
+            for inner in self.inners:
+                inner.start()
+                started.append(inner)
+        except Exception:
+            for inner in reversed(started):
+                try:
+                    if isinstance(inner, _ProfilerCuptiHes):
+                        if inner.collector is not None and inner.collector.active:
+                            inner.collector.stop(sync_cuda=False)
+                    else:
+                        inner.stop()
+                except Exception:
+                    logger.warning(
+                        "Failed to roll back inner profiler %s after start failure",
+                        type(inner).__name__,
+                        exc_info=True,
+                    )
+            raise
 
     def stop(self):
         for inner in self.inners:
@@ -526,7 +549,11 @@ class _ProfilerCuptiHes(_ProfilerConcreteBase):
 
     def stop(self):
         local_err: Optional[str] = None
+        snapshot = None
         try:
+            # Always stop the CUPTI collector BEFORE any filesystem I/O so an
+            # output_dir mkdir/export failure can never leave the collector active.
+            snapshot = self.collector.stop()
             Path(self.output_dir).mkdir(parents=True, exist_ok=True)
             filename_parts = [self.profile_id, f"TP-{get_parallel().tp_rank}"]
             if get_parallel().num_dp_ranks > 1:
@@ -540,7 +567,6 @@ class _ProfilerCuptiHes(_ProfilerConcreteBase):
                 + "-".join(filename_parts)
                 + self.output_suffix
             )
-            snapshot = self.collector.stop()
             summary_path, steps_path = self.collector.export_snapshot(
                 snapshot,
                 self.output_dir,

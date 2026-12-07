@@ -481,10 +481,11 @@ class TokenizerControlMixin:
         return await self._execute_profile(req)
 
     async def _execute_profile(self: TokenizerManager, req: ProfileReq):
-        result = (await self.profile_communicator(req))[0]
-        if not result.success:
-            raise RuntimeError(result.message)
-        return result
+        results = await self.profile_communicator(req)
+        failed = [r for r in results if not r.success]
+        if failed:
+            raise RuntimeError("; ".join(r.message for r in failed))
+        return results[0]
 
     async def start_expert_distribution_record(self: TokenizerManager):
         self.auto_create_handle_loop()
