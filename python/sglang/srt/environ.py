@@ -527,6 +527,12 @@ class Envs:
     SGLANG_PROFILE_WITH_STACK = EnvBool(True)
     SGLANG_PROFILE_RECORD_SHAPES = EnvBool(True)
     SGLANG_PROFILE_V2 = EnvBool(False)
+    # Opt-in native CUPTI Hardware Event System (HES) collector. Armed before
+    # CUDA context creation in scheduler workers; capture via activities=["CUPTI_HES"].
+    SGLANG_CUPTI_HES = EnvBool(False)
+    SGLANG_CUPTI_HES_FALLBACK_SOFTWARE = EnvBool(False)
+    SGLANG_CUPTI_HES_MAX_RECORDS = EnvInt(200000)
+    SGLANG_CUPTI_HES_STEP_TRACE_MAX_BYTES = EnvInt(8 * 1024 * 1024)
     # profile_by_stage: do not start the decode-stage capture until a decode batch
     # reaches this many requests (0 = first decode batch). Lets a batch-size bench
     # capture steady-state full-admission decode steps instead of the ramp-up.

@@ -7999,6 +7999,10 @@ def run_scheduler_process(
         display_dp_rank=display_dp_rank,
         display_moe_ep_rank=display_moe_ep_rank,
     )
+    if envs.SGLANG_CUPTI_HES.get():
+        from sglang.srt.observability.cupti_hes import arm_cupti_hes_early
+
+        arm_cupti_hes_early()
     parent_process = psutil.Process().parent()
 
     # Set up tracing

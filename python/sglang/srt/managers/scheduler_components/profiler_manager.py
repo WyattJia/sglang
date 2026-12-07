@@ -82,6 +82,8 @@ class SchedulerProfilerManager:
 
         # For ROCM
         self.rpd_profiler = None
+        # For native CUPTI HES
+        self.cupti_hes_collector = None
 
     def _init_profile(
         self,
@@ -201,7 +203,30 @@ class SchedulerProfilerManager:
             activity_map[a] for a in activities if a in activity_map
         ]
 
-        if "RPD" in activities:  # for ROCM
+        if "CUPTI_HES" in activities and torchprof_activities:
+            return ProfileReqOutput(
+                success=False,
+                message=(
+                    "Cannot combine CUPTI_HES with Torch profiler CPU/GPU activities "
+                    "in the same capture (CUPTI allows one subscriber per process)."
+                ),
+            )
+
+        if "CUPTI_HES" in activities:
+            from sglang.srt.observability.cupti_hes import get_cupti_hes_collector
+
+            collector = get_cupti_hes_collector()
+            try:
+                collector.start(
+                    max_records=envs.SGLANG_CUPTI_HES_MAX_RECORDS.get(),
+                    request_hes=True,
+                    allow_fallback=envs.SGLANG_CUPTI_HES_FALLBACK_SOFTWARE.get(),
+                )
+            except RuntimeError as e:
+                return ProfileReqOutput(success=False, message=str(e))
+            self.cupti_hes_collector = collector
+            self.profile_in_progress = True
+        elif "RPD" in activities:  # for ROCM
             from rpdTracerControl import rpdTracerControl
 
             rpdTracerControl.skipCreate()
@@ -367,6 +392,34 @@ class SchedulerProfilerManager:
                 self.torch_profiler.export_chrome_trace(
                     os.path.join(self.torch_profiler_output_dir, filename)
                 )
+            torch.distributed.barrier(self.dp_tp_cpu_group)
+
+        if self.cupti_hes_collector is not None:
+            filename_parts = [self.profile_id, f"TP-{get_parallel().tp_rank}"]
+            if get_parallel().num_dp_ranks > 1:
+                filename_parts.append(f"DP-{get_parallel().dp_rank}")
+            if get_parallel().pp_size > 1:
+                filename_parts.append(f"PP-{get_parallel().pp_rank}")
+            if get_parallel().moe_ep_size > 1:
+                filename_parts.append(f"EP-{get_parallel().moe_ep_rank}")
+            stem = stage_prefix + "-".join(filename_parts) + stage_suffix
+            try:
+                snapshot = self.cupti_hes_collector.stop()
+                summary_path, steps_path = self.cupti_hes_collector.export_snapshot(
+                    snapshot,
+                    self.torch_profiler_output_dir,
+                    stem,
+                    max_bytes=envs.SGLANG_CUPTI_HES_STEP_TRACE_MAX_BYTES.get(),
+                )
+                logger.info(
+                    "CUPTI HES summary saved to %s (steps: %s)",
+                    summary_path,
+                    steps_path,
+                )
+            except Exception:
+                logger.warning("Failed to stop/export CUPTI HES capture", exc_info=True)
+            finally:
+                self.cupti_hes_collector = None
             torch.distributed.barrier(self.dp_tp_cpu_group)
 
         if self.rpd_profiler is not None:

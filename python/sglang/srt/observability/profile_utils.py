@@ -242,6 +242,17 @@ class _ProfilerBase(ABC):
     @staticmethod
     def create(activities, with_stack, record_shapes, **kwargs):
         inners = []
+        if "CUPTI_HES" in activities and (
+            "CPU" in activities
+            or "GPU" in activities
+            or (current_platform.is_mlu() and "MLU" in activities)
+        ):
+            raise ValueError(
+                "Cannot combine CUPTI_HES with Torch profiler CPU/GPU activities "
+                "in the same capture (CUPTI allows one subscriber per process)."
+            )
+        if "CUPTI_HES" in activities:
+            inners.append(_ProfilerCuptiHes(**kwargs))
         if current_platform.is_out_of_tree():
             if current_platform.get_torch_profiler_activity_str() in activities:
                 inners.append(
@@ -410,6 +421,47 @@ class _ProfilerMemory(_ProfilerConcreteBase):
         else:
             torch.cuda.memory._dump_snapshot(memory_profile_path)
             torch.cuda.memory._record_memory_history(enabled=None)
+
+
+class _ProfilerCuptiHes(_ProfilerConcreteBase):
+    def start(self):
+        from sglang.srt.observability.cupti_hes import get_cupti_hes_collector
+
+        self.collector = get_cupti_hes_collector()
+        self.collector.start(
+            max_records=envs.SGLANG_CUPTI_HES_MAX_RECORDS.get(),
+            request_hes=True,
+            allow_fallback=envs.SGLANG_CUPTI_HES_FALLBACK_SOFTWARE.get(),
+        )
+
+    def stop(self):
+        Path(self.output_dir).mkdir(parents=True, exist_ok=True)
+        filename_parts = [self.profile_id, f"TP-{get_parallel().tp_rank}"]
+        if get_parallel().num_dp_ranks > 1:
+            filename_parts.append(f"DP-{get_parallel().dp_rank}")
+        if get_parallel().pp_size > 1:
+            filename_parts.append(f"PP-{get_parallel().pp_rank}")
+        if get_parallel().moe_ep_size > 1:
+            filename_parts.append(f"EP-{get_parallel().moe_ep_rank}")
+        stem = (
+            (self.output_prefix + "-" if self.output_prefix else "")
+            + "-".join(filename_parts)
+            + self.output_suffix
+        )
+        try:
+            snapshot = self.collector.stop()
+            summary_path, steps_path = self.collector.export_snapshot(
+                snapshot,
+                self.output_dir,
+                stem,
+                max_bytes=envs.SGLANG_CUPTI_HES_STEP_TRACE_MAX_BYTES.get(),
+            )
+            logger.info(
+                "CUPTI HES summary saved to %s (steps: %s)", summary_path, steps_path
+            )
+        except Exception:
+            logger.warning("Failed to stop/export CUPTI HES capture", exc_info=True)
+        torch.distributed.barrier(self.cpu_group)
 
 
 class _ProfilerCudart(_ProfilerConcreteBase):

@@ -244,6 +244,7 @@ from sglang.srt.model_executor.runner import (
 )
 from sglang.srt.model_executor.weight_checker import WeightChecker
 from sglang.srt.models.unlimited_ocr_v2_support.greedy_graph import UocrGreedyGraph
+from sglang.srt.observability.cupti_hes import cupti_hes_step_range
 from sglang.srt.observability.profile_utils import build_step_span_name
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
@@ -2117,13 +2118,13 @@ class ModelRunner:
             self.msprobe_debugger.start(model=self.model, rank_id=rank_id)
 
         # Step span
-        step_span_ctx = forward_nvtx_range(
-            build_step_span_name(
-                forward_batch,
-                is_draft_worker=self.is_draft_worker,
-                forward_id=self.forward_pass_id,
-            )
+        step_name = build_step_span_name(
+            forward_batch,
+            is_draft_worker=self.is_draft_worker,
+            forward_id=self.forward_pass_id,
         )
+        step_span_ctx = forward_nvtx_range(step_name)
+        cupti_hes_ctx = cupti_hes_step_range(step_name)
 
         canary_ctx = (
             context_tuple(
@@ -2148,6 +2149,7 @@ class ModelRunner:
         with (
             canary_ctx,
             step_span_ctx,
+            cupti_hes_ctx,
             record_ctx,
             recorder.with_forward_pass(
                 self.forward_pass_id,
