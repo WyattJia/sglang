@@ -46,6 +46,12 @@ class SchedulerActor:
         dist_init_addr: Optional[str] = None,
     ):
         from sglang.srt.environ import envs
+
+        if envs.SGLANG_CUPTI_HES.get():
+            from sglang.srt.observability.cupti_hes import arm_cupti_hes_early
+
+            arm_cupti_hes_early()
+
         from sglang.srt.managers.scheduler import (
             Scheduler,
             configure_scheduler_process,

@@ -18,12 +18,13 @@ import hashlib
 import json
 import logging
 import os
+import platform
 import shutil
 import subprocess
 import tempfile
 import threading
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
@@ -134,6 +135,7 @@ class CuptiHesSnapshot:
     total_kernel_records: int
     records: Tuple[CuptiKernelRecord, ...]
     step_names: Dict[int, str] = field(default_factory=dict)
+    sync_error: Optional[str] = None
 
 
 def merge_intervals(intervals: Iterable[Tuple[int, int]]) -> List[Tuple[int, int]]:
@@ -214,17 +216,56 @@ def find_cupti_paths(cuda_home: Optional[str] = None) -> Dict[str, Optional[str]
         cuda_root / "targets" / "sbsa-linux" / "lib" / "stubs",
     ]
 
-    # Also check pip-installed nvidia-cuda-cupti package if present.
+    # Probe pip-installed NVIDIA CUDA / CUPTI wheels (CUDA 13 uses nvidia.cu13,
+    # CUDA 12 uses nvidia.cuda_cupti).
     try:
         import importlib.util
 
-        spec = importlib.util.find_spec("nvidia.cuda_cupti")
-        if spec and spec.submodule_search_locations:
-            pkg_root = Path(next(iter(spec.submodule_search_locations)))
-            include_candidates.insert(0, pkg_root / "include")
-            lib_candidates.insert(0, pkg_root / "lib")
+        for pkg_name in ("nvidia.cu13", "nvidia.cuda_cupti"):
+            spec = importlib.util.find_spec(pkg_name)
+            if spec and spec.submodule_search_locations:
+                pkg_root = Path(next(iter(spec.submodule_search_locations)))
+                include_candidates.insert(0, pkg_root / "include")
+                lib_candidates.insert(0, pkg_root / "lib")
     except Exception:
         pass
+
+    # If libcupti.so is already mapped in this process (e.g. via torch),
+    # prioritize it and its sibling include directory so header and library
+    # versions match.
+    loaded_cupti = _find_loaded_cupti_in_proc_maps()
+    if loaded_cupti:
+        loaded_path = Path(loaded_cupti)
+        lib_candidates.insert(0, loaded_path.parent)
+        sibling_inc = loaded_path.parent.parent / "include"
+        if sibling_inc.is_dir():
+            include_candidates.insert(0, sibling_inc)
+
+    cupti_lib_dir: Optional[str] = None
+    cupti_so: Optional[str] = None
+    if loaded_cupti and Path(loaded_cupti).exists():
+        cupti_so = loaded_cupti
+        cupti_lib_dir = str(Path(loaded_cupti).parent)
+    else:
+        for cand in lib_candidates:
+            if not cand.is_dir():
+                continue
+            for soname in ("libcupti.so.13", "libcupti.so.12", "libcupti.so"):
+                candidate_so = cand / soname
+                if candidate_so.exists():
+                    cupti_lib_dir = str(cand)
+                    cupti_so = str(candidate_so)
+                    break
+            if cupti_so:
+                break
+
+    # Prefer headers adjacent to the selected libcupti.so before other candidates.
+    if cupti_so:
+        so_root = Path(cupti_so).resolve().parent.parent
+        for rel in ("include", "extras/CUPTI/include"):
+            adj = so_root / rel
+            if adj.is_dir():
+                include_candidates.insert(0, adj)
 
     cupti_include: Optional[str] = None
     for cand in include_candidates:
@@ -234,26 +275,13 @@ def find_cupti_paths(cuda_home: Optional[str] = None) -> Dict[str, Optional[str]
 
     cuda_include: Optional[str] = None
     for cand in [
+        *include_candidates,
         cuda_root / "include",
         cuda_root / "targets" / "x86_64-linux" / "include",
         cuda_root / "targets" / "sbsa-linux" / "include",
     ]:
         if (cand / "cuda.h").is_file():
             cuda_include = str(cand)
-            break
-
-    cupti_lib_dir: Optional[str] = None
-    cupti_so: Optional[str] = None
-    for cand in lib_candidates:
-        if not cand.is_dir():
-            continue
-        for soname in ("libcupti.so.13", "libcupti.so.12", "libcupti.so"):
-            candidate_so = cand / soname
-            if candidate_so.exists():
-                cupti_lib_dir = str(cand)
-                cupti_so = str(candidate_so)
-                break
-        if cupti_so:
             break
 
     cuda_stubs: Optional[str] = None
@@ -300,11 +328,20 @@ def build_cupti_hes_library(
     if not cxx:
         raise RuntimeError("No C++ compiler found (CXX / c++ / g++)")
 
-    cupti_h_bytes = (Path(paths["cupti_include"]) / "cupti.h").read_bytes()
+    inc_dir = Path(paths["cupti_include"])
     hasher = hashlib.sha256()
     hasher.update(src_path.read_bytes())
-    hasher.update(cupti_h_bytes)
-    hasher.update(f"{cxx}|{paths['cupti_include']}|{paths['cupti_so']}".encode())
+    for hdr_name in ("cupti.h", "cupti_version.h", "cupti_activity.h"):
+        hdr_path = inc_dir / hdr_name
+        if hdr_path.is_file():
+            hasher.update(hdr_name.encode())
+            hasher.update(hdr_path.read_bytes())
+    so_real = Path(paths["cupti_so"]).resolve()
+    so_stat = so_real.stat() if so_real.exists() else None
+    so_sig = f"{so_real}|{so_stat.st_size if so_stat else 0}"
+    hasher.update(
+        f"{platform.machine()}|{cxx}|{paths['cupti_include']}|{so_sig}".encode()
+    )
     digest = hasher.hexdigest()[:16]
 
     out_dir = Path(cache_dir) if cache_dir is not None else _default_cache_dir()
@@ -441,7 +478,7 @@ class _NativeCuptiHesBackend:
         meta = _CSnapshotMeta()
         rc = self._lib.sglang_cupti_hes_stop(ctypes.byref(meta))
         detail = _decode_cstr(meta.detail)
-        if rc != 0 and meta.num_records == 0 and meta.window_end_ns == 0:
+        if rc != 0:
             raise RuntimeError(f"CUPTI HES stop failed (rc={rc}): {detail}")
 
         n_names = ctypes.c_uint64(0)
@@ -632,6 +669,15 @@ def summarize_hes_snapshot(snapshot: CuptiHesSnapshot) -> dict:
         "state_errors": snapshot.state_errors,
         "parse_errors": snapshot.parse_errors,
         "buffer_errors": snapshot.buffer_errors,
+        "sync_error": snapshot.sync_error,
+        "incomplete": bool(
+            snapshot.dropped_records
+            or snapshot.truncated_records
+            or snapshot.state_errors
+            or snapshot.parse_errors
+            or snapshot.buffer_errors
+            or snapshot.sync_error
+        ),
         "matched_kernels": matched,
         "unmatched_kernels": unmatched,
         "ambiguous_kernels": ambiguous,
@@ -837,14 +883,21 @@ class CuptiHesCollector:
     ) -> CuptiHesStatus:
         global _HES_CAPTURE_ACTIVE
         with self._lock:
+            if self._active:
+                raise RuntimeError("CUPTI HES capture is already active")
             backend = self._ensure_backend()
             st = backend.status()
             if not st.armed:
                 st = backend.arm(request_hes=request_hes, allow_fallback=allow_fallback)
+            if request_hes and not allow_fallback and not st.hes_enabled:
+                raise RuntimeError(
+                    "CUPTI HES strict mode requested, but collector is armed in "
+                    f"mode={st.mode!r}: {st.detail}"
+                )
             self._status = st
+            backend.start(max_records=max_records, buffer_size_bytes=buffer_size_bytes)
             self._next_step_id = 0
             self._step_names = {}
-            backend.start(max_records=max_records, buffer_size_bytes=buffer_size_bytes)
             self._active = True
             _HES_CAPTURE_ACTIVE = True
             return self._status
@@ -875,18 +928,22 @@ class CuptiHesCollector:
                 raise RuntimeError("CUPTI HES capture is not active")
             self._active = False
             _HES_CAPTURE_ACTIVE = False
+            sync_error: Optional[str] = None
             if sync_cuda:
                 try:
                     import torch
 
                     if torch.cuda.is_available() and torch.cuda.is_initialized():
                         torch.cuda.synchronize()
-                except Exception:
-                    logger.debug(
-                        "Skipping torch.cuda.synchronize before CUPTI HES flush",
-                        exc_info=True,
+                except Exception as exc:
+                    sync_error = f"{type(exc).__name__}: {exc}"
+                    logger.warning(
+                        "torch.cuda.synchronize failed before CUPTI HES flush: %s",
+                        sync_error,
                     )
             snapshot = self._backend.stop(self._step_names)
+            if sync_error is not None:
+                snapshot = replace(snapshot, sync_error=sync_error)
             self._status = self._backend.status()
             return snapshot
 
@@ -960,6 +1017,50 @@ def arm_cupti_hes_early() -> Optional[CuptiHesStatus]:
         status.detail,
     )
     return status
+
+
+def is_cupti_hes_armed() -> bool:
+    """Return True if the process-global CUPTI HES collector currently holds CUPTI."""
+    if _GLOBAL_COLLECTOR is None:
+        return False
+    st = _GLOBAL_COLLECTOR.status()
+    return bool(st is not None and st.armed)
+
+
+def validate_cupti_hes_activities(
+    activities: Iterable[str],
+    *,
+    merge_profiles: bool = False,
+    out_of_tree_activity: Optional[str] = None,
+    check_armed_conflict: bool = True,
+) -> Optional[str]:
+    """Validate CUPTI_HES activity constraints; return error message or None."""
+    acts = set(activities)
+    torch_gpu_acts = {"GPU", "MLU"}
+    if out_of_tree_activity:
+        torch_gpu_acts.add(out_of_tree_activity)
+    torch_all_acts = torch_gpu_acts | {"CPU"}
+
+    if "CUPTI_HES" in acts:
+        if acts & torch_all_acts:
+            return (
+                "Cannot combine CUPTI_HES with Torch profiler CPU/GPU activities "
+                "in the same capture (CUPTI allows one subscriber per process)."
+            )
+        if merge_profiles:
+            return (
+                "merge_profiles=True is not supported with CUPTI_HES "
+                "(HES exports per-rank .hes-summary.json and .hes.steps.json)."
+            )
+        return None
+
+    if check_armed_conflict and (acts & torch_gpu_acts) and is_cupti_hes_armed():
+        return (
+            "Cannot run Torch GPU profiler while CUPTI HES is armed in this "
+            "worker process (CUPTI allows one subscriber per process; unset "
+            "SGLANG_CUPTI_HES to use Torch GPU profiler)."
+        )
+    return None
 
 
 def cupti_hes_step_range(step_name: str):

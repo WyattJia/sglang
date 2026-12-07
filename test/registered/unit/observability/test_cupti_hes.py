@@ -483,6 +483,198 @@ class TestCuptiHesCollectorAndProfilerHooks(unittest.TestCase):
                 prof.stop()
             barrier.assert_called_once_with(None)
 
+    def test_duplicate_start_strict_mode_and_concurrent_pop(self):
+        # 1. Ordinary-mode arm must reject strict start(allow_fallback=False).
+        ord_backend = _FakeCuptiBackend(hes_supported=False)
+        ord_collector = CuptiHesCollector(backend=ord_backend)
+        ord_collector.arm(request_hes=True, allow_fallback=True)
+        with self.assertRaises(RuntimeError):
+            ord_collector.start(request_hes=True, allow_fallback=False)
+
+        # 2. Duplicate start must not clear active step names or step IDs.
+        backend = _FakeCuptiBackend(hes_supported=True)
+        collector = CuptiHesCollector(backend=backend)
+        collector.arm(request_hes=True, allow_fallback=False)
+        collector.start(request_hes=True, allow_fallback=False)
+        with collector.step_scope("step[PREFILL bs=1]") as sid1:
+            self.assertEqual(sid1, 1)
+            with self.assertRaises(RuntimeError):
+                collector.start(request_hes=True, allow_fallback=False)
+        # Step name must still be preserved after rejected duplicate start.
+        snap = collector.stop(sync_cuda=False)
+        self.assertEqual(snap.step_names, {1: "step[PREFILL bs=1]"})
+
+        # 3. Concurrent stop inside step_scope still pops the pushed external ID.
+        collector.start(request_hes=True, allow_fallback=False)
+        with collector.step_scope("step[DECODE bs=2]") as sid2:
+            self.assertEqual(sid2, 1)
+            collector.stop(sync_cuda=False)
+        self.assertEqual(backend.pushed_steps, [1])
+        self.assertEqual(backend.popped_steps, [1])
+
+    def test_sync_cuda_error_marks_snapshot_incomplete(self):
+        backend = _FakeCuptiBackend(hes_supported=True)
+        collector = CuptiHesCollector(backend=backend)
+        collector.arm(request_hes=True, allow_fallback=False)
+        collector.start(request_hes=True, allow_fallback=False)
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.is_initialized", return_value=True),
+            patch("torch.cuda.synchronize", side_effect=RuntimeError("cuda sync boom")),
+        ):
+            snap = collector.stop(sync_cuda=True)
+        self.assertIn("cuda sync boom", snap.sync_error or "")
+        summary = summarize_hes_snapshot(snap)
+        self.assertTrue(summary["incomplete"])
+        self.assertIn("cuda sync boom", summary["sync_error"])
+
+    def test_v1_stop_failure_reports_false_and_armed_hes_blocks_gpu_kineto(self):
+        ranks = SimpleNamespace(tp_rank=0, num_dp_ranks=1, pp_size=1, moe_ep_size=1)
+        backend = _FakeCuptiBackend(hes_supported=True, fail_stop=True)
+        collector = CuptiHesCollector(backend=backend)
+        collector.arm(request_hes=True, allow_fallback=False)
+
+        with TemporaryDirectory() as tmp:
+            manager = SchedulerProfilerManager.__new__(SchedulerProfilerManager)
+            manager.profile_in_progress = False
+            manager.torch_profiler = None
+            manager.cupti_hes_collector = None
+            manager.rpd_profiler = None
+            manager.rpd_profile_path = None
+            manager.torch_profiler_output_dir = Path(tmp)
+            manager.torch_profiler_with_stack = False
+            manager.torch_profiler_record_shapes = False
+            manager.profile_prefix = ""
+            manager.profile_id = "hes-err"
+            manager.profiler_activities = ["CUPTI_HES"]
+            manager.dp_tp_cpu_group = None
+            manager.merge_profiles = False
+            manager.detailed_annotations = False
+            module = "sglang.srt.managers.scheduler_components.profiler_manager"
+
+            with (
+                patch.object(cupti_hes, "_GLOBAL_COLLECTOR", collector),
+                patch.object(
+                    cupti_hes, "get_cupti_hes_collector", return_value=collector
+                ),
+                patch(module + ".get_parallel", return_value=ranks),
+                patch(module + ".torch.distributed.barrier") as barrier,
+                envs.SGLANG_PROFILE_V2.override(False),
+            ):
+                # Armed HES blocks ordinary Torch GPU profiler and merge_profiles=True.
+                gpu_res = manager._init_profile(
+                    tmp, None, None, ["CPU", "GPU"], False, False, False, "gpu-conflict"
+                )
+                self.assertFalse(gpu_res.success)
+                self.assertIn("CUPTI HES", gpu_res.message)
+
+                merge_res = manager._init_profile(
+                    tmp,
+                    None,
+                    None,
+                    ["CUPTI_HES"],
+                    False,
+                    False,
+                    False,
+                    "hes-merge",
+                    merge_profiles=True,
+                )
+                self.assertFalse(merge_res.success)
+                self.assertIn("merge_profiles", merge_res.message)
+
+                # Stop failure still hits barrier AND returns success=False.
+                self.assertTrue(manager._start_profile().success)
+                stop_res = manager._stop_profile()
+                self.assertFalse(stop_res.success)
+                self.assertIn("stop/export failed", stop_res.message)
+                barrier.assert_called_once_with(None)
+
+                # CUDA graph capture Kineto profiler is also blocked when HES is armed.
+                from sglang.srt.model_executor.runner_backend.capture_profile import (
+                    CaptureProfileOptions,
+                    create_cuda_capture_profile,
+                )
+
+                with self.assertRaises(RuntimeError):
+                    create_cuda_capture_profile(
+                        CaptureProfileOptions("decode", False, lambda: None)
+                    )
+
+    def test_v2_configure_validation_stage_trigger_count_and_mkdir_barrier(self):
+        ranks = SimpleNamespace(tp_rank=0, num_dp_ranks=1, pp_size=1, moe_ep_size=1)
+        device = SimpleNamespace(gpu_id=0, base_gpu_id=0)
+        with patch(
+            "sglang.srt.observability.profile_utils.get_device", return_value=device
+        ):
+            pm = profile_utils.ProfileManager(cpu_group=None)
+
+        # Invalid V2 requests return ProfileReqOutput(success=False) cleanly.
+        res_combo = pm.configure(
+            output_dir="/tmp",
+            start_step=None,
+            num_steps=1,
+            activities=["CUPTI_HES", "GPU"],
+            with_stack=False,
+            record_shapes=False,
+            profile_by_stage=True,
+            profile_id="bad-combo",
+            merge_profiles=False,
+            profile_prefix="",
+        )
+        self.assertFalse(res_combo.success)
+        res_manual = pm.configure(
+            output_dir="/tmp",
+            start_step=None,
+            num_steps=1,
+            activities=["CUPTI_HES"],
+            with_stack=False,
+            record_shapes=False,
+            profile_by_stage=False,
+            profile_id="no-stage",
+            merge_profiles=False,
+            profile_prefix="",
+        )
+        self.assertFalse(res_manual.success)
+
+        # Stage trigger with num_steps=1 starts before step 1 and stops before step 2.
+        events = []
+        trig = profile_utils._StageBasedTrigger(
+            on_start=lambda stage: events.append(("start", stage)),
+            on_stop=lambda: events.append(("stop",)),
+        )
+        trig.configure(num_steps=1, interesting_stages=["decode"])
+        trig.step("decode")
+        trig.step("decode")
+        trig.step("decode")
+        self.assertEqual(events, [("start", "decode"), ("stop",)])
+
+        # V2 stop still hits barrier even when output_dir mkdir fails.
+        backend = _FakeCuptiBackend(hes_supported=True)
+        collector = CuptiHesCollector(backend=backend)
+        collector.arm(request_hes=True, allow_fallback=False)
+        prof = profile_utils._ProfilerCuptiHes(
+            output_dir="/tmp/unused",
+            output_prefix="",
+            output_suffix="",
+            profile_id="mkdir-fail",
+            cpu_group=None,
+            first_rank_in_node=True,
+        )
+        with (
+            patch.object(cupti_hes, "get_cupti_hes_collector", return_value=collector),
+            patch(
+                "sglang.srt.observability.profile_utils.get_parallel",
+                return_value=ranks,
+            ),
+            patch(
+                "sglang.srt.observability.profile_utils.torch.distributed.barrier"
+            ) as barrier,
+            patch.object(Path, "mkdir", side_effect=OSError("disk full")),
+        ):
+            prof.start()
+            prof.stop()
+        barrier.assert_called_once_with(None)
+
 
 if __name__ == "__main__":
     unittest.main()

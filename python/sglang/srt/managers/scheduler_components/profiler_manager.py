@@ -123,14 +123,28 @@ class SchedulerProfilerManager:
                 message="Profiling is already in progress. Call /stop_profile first.",
             )
 
-        self.profile_by_stage = profile_by_stage
-        self.merge_profiles = merge_profiles
-
         if output_dir is None:
             output_dir = envs.SGLANG_TORCH_PROFILER_DIR.get()
         if activities is None:
             activities = ["CPU", "GPU"]
 
+        from sglang.srt.observability.cupti_hes import validate_cupti_hes_activities
+
+        out_of_tree_act = (
+            current_platform.get_torch_profiler_activity_str()
+            if current_platform.is_out_of_tree()
+            else None
+        )
+        act_err = validate_cupti_hes_activities(
+            activities,
+            merge_profiles=merge_profiles,
+            out_of_tree_activity=out_of_tree_act,
+        )
+        if act_err is not None:
+            return ProfileReqOutput(success=False, message=act_err)
+
+        self.profile_by_stage = profile_by_stage
+        self.merge_profiles = merge_profiles
         self.torch_profiler_output_dir = Path(output_dir).expanduser()
         self.torch_profiler_with_stack = with_stack
         self.torch_profiler_record_shapes = record_shapes
@@ -203,27 +217,48 @@ class SchedulerProfilerManager:
             activity_map[a] for a in activities if a in activity_map
         ]
 
-        if "CUPTI_HES" in activities and torchprof_activities:
-            return ProfileReqOutput(
-                success=False,
-                message=(
-                    "Cannot combine CUPTI_HES with Torch profiler CPU/GPU activities "
-                    "in the same capture (CUPTI allows one subscriber per process)."
-                ),
-            )
+        from sglang.srt.observability.cupti_hes import validate_cupti_hes_activities
+
+        out_of_tree_act = (
+            current_platform.get_torch_profiler_activity_str()
+            if current_platform.is_out_of_tree()
+            else None
+        )
+        act_err = validate_cupti_hes_activities(
+            activities,
+            merge_profiles=self.merge_profiles,
+            out_of_tree_activity=out_of_tree_act,
+        )
+        if act_err is not None:
+            return ProfileReqOutput(success=False, message=act_err)
 
         if "CUPTI_HES" in activities:
             from sglang.srt.observability.cupti_hes import get_cupti_hes_collector
 
             collector = get_cupti_hes_collector()
+            local_err: Optional[str] = None
+            started_locally = False
             try:
                 collector.start(
                     max_records=envs.SGLANG_CUPTI_HES_MAX_RECORDS.get(),
                     request_hes=True,
                     allow_fallback=envs.SGLANG_CUPTI_HES_FALLBACK_SOFTWARE.get(),
                 )
-            except RuntimeError as e:
-                return ProfileReqOutput(success=False, message=str(e))
+                started_locally = True
+            except Exception as e:
+                local_err = f"TP-{get_parallel().tp_rank} start failed: {e}"
+
+            all_errs = self._gather_rank_errors(local_err)
+            if all_errs:
+                if started_locally:
+                    try:
+                        collector.stop(sync_cuda=False)
+                    except Exception:
+                        logger.warning(
+                            "Failed to roll back CUPTI HES capture after rank error",
+                            exc_info=True,
+                        )
+                return ProfileReqOutput(success=False, message="; ".join(all_errs))
             self.cupti_hes_collector = collector
             self.profile_in_progress = True
         elif "RPD" in activities:  # for ROCM
@@ -394,6 +429,7 @@ class SchedulerProfilerManager:
                 )
             torch.distributed.barrier(self.dp_tp_cpu_group)
 
+        hes_errors: List[str] = []
         if self.cupti_hes_collector is not None:
             filename_parts = [self.profile_id, f"TP-{get_parallel().tp_rank}"]
             if get_parallel().num_dp_ranks > 1:
@@ -403,6 +439,7 @@ class SchedulerProfilerManager:
             if get_parallel().moe_ep_size > 1:
                 filename_parts.append(f"EP-{get_parallel().moe_ep_rank}")
             stem = stage_prefix + "-".join(filename_parts) + stage_suffix
+            local_err: Optional[str] = None
             try:
                 snapshot = self.cupti_hes_collector.stop()
                 summary_path, steps_path = self.cupti_hes_collector.export_snapshot(
@@ -416,11 +453,13 @@ class SchedulerProfilerManager:
                     summary_path,
                     steps_path,
                 )
-            except Exception:
+            except Exception as exc:
+                local_err = f"TP-{get_parallel().tp_rank} stop/export failed: {exc}"
                 logger.warning("Failed to stop/export CUPTI HES capture", exc_info=True)
             finally:
                 self.cupti_hes_collector = None
             torch.distributed.barrier(self.dp_tp_cpu_group)
+            hes_errors = self._gather_rank_errors(local_err)
 
         if self.rpd_profiler is not None:
             self.rpd_profiler.rangePop()
@@ -471,7 +510,23 @@ class SchedulerProfilerManager:
         self.profiler_start_forward_ct = None
 
         self._apply_detailed_annotations(False)
+        if hes_errors:
+            return ProfileReqOutput(success=False, message="; ".join(hes_errors))
         return ProfileReqOutput(success=True, message=f"Succeeded.{merge_message}")
+
+    def _gather_rank_errors(self, local_err: Optional[str]) -> List[str]:
+        if (
+            self.dp_tp_cpu_group is not None
+            and torch.distributed.is_available()
+            and torch.distributed.is_initialized()
+        ):
+            world_size = torch.distributed.get_world_size(group=self.dp_tp_cpu_group)
+            gathered: List[Optional[str]] = [None] * world_size
+            torch.distributed.all_gather_object(
+                gathered, local_err, group=self.dp_tp_cpu_group
+            )
+            return [e for e in gathered if e]
+        return [local_err] if local_err else []
 
     def _profile_batch_predicate(self, batch: ScheduleBatch):
         if envs.SGLANG_PROFILE_V2.get():
@@ -481,7 +536,14 @@ class SchedulerProfilerManager:
         if self.profile_by_stage:
             if batch.forward_mode.is_prefill():
                 if self.profiler_prefill_ct == 0:
-                    self._start_profile(batch.forward_mode)
+                    start_res = self._start_profile(batch.forward_mode)
+                    if start_res is not None and not start_res.success:
+                        logger.error(
+                            "Deferred prefill profile start failed: %s",
+                            start_res.message,
+                        )
+                        self.profile_by_stage = False
+                        return
                 self.profiler_prefill_ct += 1
                 if self.profiler_prefill_ct > self.profiler_target_prefill_ct:
                     if self.profile_in_progress:
@@ -495,7 +557,14 @@ class SchedulerProfilerManager:
                     if min_bs > 0 and batch.batch_size() < min_bs:
                         # Wait for full admission before capturing the decode stage
                         return
-                    self._start_profile(batch.forward_mode)
+                    start_res = self._start_profile(batch.forward_mode)
+                    if start_res is not None and not start_res.success:
+                        logger.error(
+                            "Deferred decode profile start failed: %s",
+                            start_res.message,
+                        )
+                        self.profile_by_stage = False
+                        return
                 self.profiler_decode_ct += 1
                 if self.profiler_decode_ct > self.profiler_target_decode_ct:
                     if self.profile_in_progress:
@@ -517,7 +586,11 @@ class SchedulerProfilerManager:
                 self.profiler_start_forward_ct
                 and self.profiler_start_forward_ct == self.get_forward_ct()
             ):
-                self._start_profile()
+                start_res = self._start_profile()
+                if start_res is not None and not start_res.success:
+                    logger.error("Deferred profile start failed: %s", start_res.message)
+                    self.profiler_start_forward_ct = None
+                    self.profiler_target_forward_ct = None
 
     def _profile(self, recv_req: ProfileReq):
         if recv_req.req_type == ProfileReqType.START_PROFILE:
@@ -537,7 +610,7 @@ class SchedulerProfilerManager:
                     recv_req.profile_stages,
                 )
             else:
-                self._init_profile(
+                init_res = self._init_profile(
                     recv_req.output_dir,
                     recv_req.start_step,
                     recv_req.num_steps,
@@ -550,6 +623,8 @@ class SchedulerProfilerManager:
                     recv_req.profile_prefix,
                     recv_req.detailed_annotations,
                 )
+                if not init_res.success:
+                    return init_res
                 return self._start_profile()
         else:
             return self._stop_profile()

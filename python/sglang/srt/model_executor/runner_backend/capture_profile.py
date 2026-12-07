@@ -31,6 +31,14 @@ class CaptureProfileOptions:
 
 
 def create_cuda_capture_profile(options: CaptureProfileOptions):
+    from sglang.srt.observability.cupti_hes import is_cupti_hes_armed
+
+    if is_cupti_hes_armed():
+        raise RuntimeError(
+            "CUDA graph capture Torch profiling cannot run while CUPTI HES is "
+            "armed in this worker process (CUPTI allows one subscriber per "
+            "process; unset SGLANG_CUPTI_HES to profile CUDA graph capture)."
+        )
     if options.per_shape:
         # SGLANG_GRAPH_BATCH_CAPTURE: the profiler is stepped once per
         # captured shape (see FullCudaGraphBackend.capture_one), so

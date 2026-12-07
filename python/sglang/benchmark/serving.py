@@ -2628,8 +2628,8 @@ def cli_main():
         type=str,
         nargs="+",
         default=["CPU", "GPU"],
-        choices=["CPU", "GPU", "CUDA_PROFILER", "XPU", "MLU", "MEM"],
-        help="Profiler activities to capture: CPU, GPU, XPU, MLU, CUDA_PROFILER, MEM "
+        choices=["CPU", "GPU", "CUDA_PROFILER", "CUPTI_HES", "XPU", "MLU", "MEM"],
+        help="Profiler activities to capture: CPU, GPU, XPU, MLU, CUDA_PROFILER, CUPTI_HES, MEM "
         "(MEM dumps a torch.cuda.memory snapshot, viewable at https://pytorch.org/memory_viz).",
     )
     parser.add_argument(

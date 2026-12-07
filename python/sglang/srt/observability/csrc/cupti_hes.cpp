@@ -125,6 +125,7 @@ std::string g_mode = "unarmed";
 std::string g_cupti_library_path;
 std::string g_detail;
 
+std::atomic<bool> g_armed_atomic{false};
 std::atomic<bool> g_active{false};
 std::atomic<uint64_t> g_buffer_size_bytes{kDefaultBufferBytes};
 std::atomic<uint64_t> g_max_records{kDefaultMaxRecords};
@@ -442,6 +443,7 @@ int sglang_cupti_hes_arm(
   g_mode = mode;
   g_detail = detail;
   g_armed = true;
+  g_armed_atomic.store(true, std::memory_order_release);
   fill_status(out_status);
   return 0;
 }
@@ -492,21 +494,32 @@ int sglang_cupti_hes_start(uint64_t max_records, uint64_t buffer_size_bytes) {
   g_window_start_ns = ts;
   g_window_end_ns = ts;
 
-  rc = cuptiActivityEnable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL);
-  g_last_cupti_status = static_cast<int32_t>(rc);
-  if (rc != CUPTI_SUCCESS) {
-    g_detail =
-        "cuptiActivityEnable(CONCURRENT_KERNEL) failed: " + cupti_error_str(rc);
-    return -4;
-  }
+  constexpr CUpti_ActivityKind kCaptureKinds[] = {
+      CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL,
+      CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION,
+      CUPTI_ACTIVITY_KIND_RUNTIME,
+      CUPTI_ACTIVITY_KIND_DRIVER,
+  };
+  constexpr const char* kCaptureKindNames[] = {
+      "CONCURRENT_KERNEL",
+      "EXTERNAL_CORRELATION",
+      "RUNTIME",
+      "DRIVER",
+  };
+  constexpr size_t kNumCaptureKinds =
+      sizeof(kCaptureKinds) / sizeof(kCaptureKinds[0]);
 
-  rc = cuptiActivityEnable(CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION);
-  g_last_cupti_status = static_cast<int32_t>(rc);
-  if (rc != CUPTI_SUCCESS) {
-    cuptiActivityDisable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL);
-    g_detail = "cuptiActivityEnable(EXTERNAL_CORRELATION) failed: " +
-               cupti_error_str(rc);
-    return -5;
+  for (size_t i = 0; i < kNumCaptureKinds; ++i) {
+    rc = cuptiActivityEnable(kCaptureKinds[i]);
+    g_last_cupti_status = static_cast<int32_t>(rc);
+    if (rc != CUPTI_SUCCESS) {
+      for (size_t j = i; j > 0; --j) {
+        cuptiActivityDisable(kCaptureKinds[j - 1]);
+      }
+      g_detail = std::string("cuptiActivityEnable(") + kCaptureKindNames[i] +
+                 ") failed: " + cupti_error_str(rc);
+      return -4 - static_cast<int>(i);
+    }
   }
 
   g_active.store(true, std::memory_order_release);
@@ -514,14 +527,16 @@ int sglang_cupti_hes_start(uint64_t max_records, uint64_t buffer_size_bytes) {
 }
 
 int sglang_cupti_hes_push_step(uint64_t step_id) {
-  if (!g_active.load(std::memory_order_acquire)) return 0;
+  if (!g_active.load(std::memory_order_acquire)) return 1;
   const CUptiResult rc = cuptiActivityPushExternalCorrelationId(
       CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM0, step_id);
   return rc == CUPTI_SUCCESS ? 0 : static_cast<int>(rc);
 }
 
 int sglang_cupti_hes_pop_step(uint64_t* popped_id) {
-  if (!g_active.load(std::memory_order_acquire)) return 0;
+  // Always pop if armed so a concurrent stop() never leaks an unmatched ID
+  // on the calling thread's external correlation stack.
+  if (!g_armed_atomic.load(std::memory_order_acquire)) return 1;
   uint64_t popped = 0;
   const CUptiResult rc = cuptiActivityPopExternalCorrelationId(
       CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM0, &popped);
@@ -535,16 +550,9 @@ int sglang_cupti_hes_stop(SglangCuptiSnapshotMeta* out_meta) {
     g_detail = "CUPTI HES capture is not active";
     return -1;
   }
-  g_active.store(false, std::memory_order_release);
 
-  // Flush and disable outside g_data_mutex so buffer_completed never deadlocks.
-  CUptiResult rc_flush1 = cuptiActivityFlushAll(0);
-  CUptiResult rc_dis_k =
-      cuptiActivityDisable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL);
-  CUptiResult rc_dis_e =
-      cuptiActivityDisable(CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION);
-  CUptiResult rc_flush2 = cuptiActivityFlushAll(0);
-
+  // Record window_end_ns BEFORE disabling/flushing (after caller's GPU sync)
+  // so uncovered_ns excludes profiler flush/parse overhead.
   uint64_t end_ts = g_window_start_ns;
   CUptiResult rc_ts = cuptiGetTimestamp(&end_ts);
   if (rc_ts == CUPTI_SUCCESS && end_ts >= g_window_start_ns) {
@@ -553,8 +561,27 @@ int sglang_cupti_hes_stop(SglangCuptiSnapshotMeta* out_meta) {
     g_window_end_ns = g_window_start_ns;
   }
 
+  g_active.store(false, std::memory_order_release);
+
+  // Disable and flush outside g_data_mutex so buffer_completed never deadlocks.
+  CUptiResult rc_dis_drv = cuptiActivityDisable(CUPTI_ACTIVITY_KIND_DRIVER);
+  CUptiResult rc_dis_rt = cuptiActivityDisable(CUPTI_ACTIVITY_KIND_RUNTIME);
+  CUptiResult rc_dis_e =
+      cuptiActivityDisable(CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION);
+  CUptiResult rc_dis_k =
+      cuptiActivityDisable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL);
+  CUptiResult rc_flush1 = cuptiActivityFlushAll(0);
+  CUptiResult rc_flush2 =
+      cuptiActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED);
+
   CUptiResult first_err = CUPTI_SUCCESS;
-  for (CUptiResult r : {rc_flush1, rc_dis_k, rc_dis_e, rc_flush2, rc_ts}) {
+  for (CUptiResult r : {rc_ts,
+                        rc_dis_drv,
+                        rc_dis_rt,
+                        rc_dis_e,
+                        rc_dis_k,
+                        rc_flush1,
+                        rc_flush2}) {
     if (r != CUPTI_SUCCESS && first_err == CUPTI_SUCCESS) {
       first_err = r;
     }
@@ -659,10 +686,12 @@ const char* const* sglang_cupti_hes_snapshot_names(uint64_t* out_count) {
 int sglang_cupti_hes_shutdown() {
   std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
   if (g_active.exchange(false, std::memory_order_acq_rel)) {
-    cuptiActivityFlushAll(0);
-    cuptiActivityDisable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL);
+    cuptiActivityDisable(CUPTI_ACTIVITY_KIND_DRIVER);
+    cuptiActivityDisable(CUPTI_ACTIVITY_KIND_RUNTIME);
     cuptiActivityDisable(CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION);
+    cuptiActivityDisable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL);
     cuptiActivityFlushAll(0);
+    cuptiActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED);
   }
   if (g_subscribed && g_subscriber != nullptr) {
     cuptiUnsubscribe(g_subscriber);
@@ -678,6 +707,7 @@ int sglang_cupti_hes_shutdown() {
     g_snapshot_name_ptrs.clear();
   }
   g_armed = false;
+  g_armed_atomic.store(false, std::memory_order_release);
   g_hes_enabled = false;
   g_mode = "unarmed";
   return 0;

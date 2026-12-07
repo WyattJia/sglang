@@ -16,6 +16,7 @@ import dataclasses
 import faulthandler
 import logging
 import math
+import multiprocessing as _mp
 import os
 import signal
 import sys
@@ -37,6 +38,18 @@ from typing import (
     Tuple,
     Union,
 )
+
+# Arm CUPTI Hardware Event System (HES) in spawned worker processes BEFORE
+# importing torch or any kernel modules (e.g., Mamba/FLA) that query CUDA at
+# import time and could initialize a CUDA context.
+from sglang.srt.environ import envs as _early_envs  # isort: skip
+
+if _early_envs.SGLANG_CUPTI_HES.get() and _mp.current_process().name != "MainProcess":
+    from sglang.srt.observability.cupti_hes import (
+        arm_cupti_hes_early as _arm_cupti_hes_early,
+    )
+
+    _arm_cupti_hes_early()
 
 from sglang.srt.runtime_context import (
     SpawnRanks,

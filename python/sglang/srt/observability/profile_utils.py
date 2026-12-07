@@ -101,19 +101,69 @@ class ProfileManager:
         profile_stages: Optional[List[str]] = None,
         detailed_annotations: bool = False,
     ):
-        self.detailed_annotations = detailed_annotations
-        # not supported yet
-        assert start_step is None
-        assert profile_by_stage, (
-            "only support profile_by_stage=true now"
-        )  # `false` can be easily supported
-        assert not merge_profiles
+        if start_step is not None:
+            return ProfileReqOutput(
+                success=False,
+                message="Profile V2 does not support start_step yet.",
+            )
+        if not profile_by_stage:
+            return ProfileReqOutput(
+                success=False,
+                message="Profile V2 currently requires profile_by_stage=True.",
+            )
+        if merge_profiles:
+            return ProfileReqOutput(
+                success=False,
+                message="Profile V2 does not support merge_profiles=True yet.",
+            )
+        if self.stage_based_trigger.running_state is not None:
+            return ProfileReqOutput(
+                success=False,
+                message="Profiling is already in progress.",
+            )
 
         if output_dir is None:
             output_dir = envs.SGLANG_TORCH_PROFILER_DIR.get()
         if activities is None:
             activities = ["CPU", "GPU"]
 
+        from sglang.srt.observability.cupti_hes import (
+            get_cupti_hes_collector,
+            validate_cupti_hes_activities,
+        )
+
+        out_of_tree_act = (
+            current_platform.get_torch_profiler_activity_str()
+            if current_platform.is_out_of_tree()
+            else None
+        )
+        act_err = validate_cupti_hes_activities(
+            activities,
+            merge_profiles=merge_profiles,
+            out_of_tree_activity=out_of_tree_act,
+        )
+        if act_err is not None:
+            return ProfileReqOutput(success=False, message=act_err)
+
+        if "CUPTI_HES" in activities:
+            collector = get_cupti_hes_collector()
+            st = collector.status()
+            allow_fallback = envs.SGLANG_CUPTI_HES_FALLBACK_SOFTWARE.get()
+            if (
+                st is not None
+                and st.armed
+                and not st.hes_enabled
+                and not allow_fallback
+            ):
+                return ProfileReqOutput(
+                    success=False,
+                    message=(
+                        "CUPTI HES strict mode requested, but collector is armed in "
+                        f"mode={st.mode!r}: {st.detail}"
+                    ),
+                )
+
+        self.detailed_annotations = detailed_annotations
         self.profiler_kwargs = dict(
             activities=activities,
             with_stack=with_stack,
@@ -131,10 +181,16 @@ class ProfileManager:
         return ProfileReqOutput(success=True, message="Succeeded")
 
     def manual_start(self):
-        raise NotImplementedError("manually start is only supported yet")
+        return ProfileReqOutput(
+            success=False,
+            message="Profile V2 does not support manual_start (set profile_by_stage=True).",
+        )
 
     def manual_stop(self):
-        raise NotImplementedError("manually stop is only supported yet")
+        return ProfileReqOutput(
+            success=False,
+            message="Profile V2 does not support manual_stop (set profile_by_stage=True).",
+        )
 
     def _do_start(self, stage: Optional[str] = None):
         logger.info(
@@ -147,13 +203,24 @@ class ProfileManager:
         # Fold the per-phase c_/g_ aggregates into the step span while this
         # stage's profile is active (v2 auto-start path; reset in _do_stop).
         set_detailed_annotations_enabled(self.detailed_annotations)
-        self.profiler = _ProfilerBase.create(
-            **self.profiler_kwargs,
-            cpu_group=self.cpu_group,
-            first_rank_in_node=self.first_rank_in_node,
-            output_suffix=f"-{stage}" if stage else "",
-        )
-        self.profiler.start()
+        try:
+            self.profiler = _ProfilerBase.create(
+                **self.profiler_kwargs,
+                cpu_group=self.cpu_group,
+                first_rank_in_node=self.first_rank_in_node,
+                output_suffix=f"-{stage}" if stage else "",
+            )
+            self.profiler.start()
+        except Exception:
+            logger.error(
+                "Profile V2 failed to start for stage=%s; disarming trigger",
+                stage,
+                exc_info=True,
+            )
+            self.profiler = None
+            self.stage_based_trigger.running_state = None
+            self.stage_based_trigger.stage_configs.clear()
+            set_detailed_annotations_enabled(False)
 
     def _do_stop(self):
         logger.info("Stop profiling...")
@@ -214,7 +281,7 @@ class _StageBasedTrigger:
 
         # Maybe stop
         if ((s := self.running_state) is not None) and (
-            (s.curr_count > self.stage_configs[s.curr_stage].target_count)
+            (s.curr_count >= self.stage_configs[s.curr_stage].target_count)
             or (stage != s.curr_stage)
         ):
             del self.stage_configs[s.curr_stage]
@@ -229,10 +296,11 @@ class _StageBasedTrigger:
             )
             self.on_start(stage=stage)
 
-        # Sanity check
-        assert (self.running_state is not None) == (stage in self.stage_configs)
-        if (s := self.running_state) is not None:
-            assert s.curr_stage == stage
+        # Sanity check (skipped if on_start disarmed the trigger on error)
+        if self.stage_configs:
+            assert (self.running_state is not None) == (stage in self.stage_configs)
+            if (s := self.running_state) is not None:
+                assert s.curr_stage == stage
 
 
 # ======================================== Concrete profilers ==========================================
@@ -242,15 +310,19 @@ class _ProfilerBase(ABC):
     @staticmethod
     def create(activities, with_stack, record_shapes, **kwargs):
         inners = []
-        if "CUPTI_HES" in activities and (
-            "CPU" in activities
-            or "GPU" in activities
-            or (current_platform.is_mlu() and "MLU" in activities)
-        ):
-            raise ValueError(
-                "Cannot combine CUPTI_HES with Torch profiler CPU/GPU activities "
-                "in the same capture (CUPTI allows one subscriber per process)."
-            )
+        from sglang.srt.observability.cupti_hes import validate_cupti_hes_activities
+
+        out_of_tree_act = (
+            current_platform.get_torch_profiler_activity_str()
+            if current_platform.is_out_of_tree()
+            else None
+        )
+        act_err = validate_cupti_hes_activities(
+            activities,
+            out_of_tree_activity=out_of_tree_act,
+        )
+        if act_err is not None:
+            raise ValueError(act_err)
         if "CUPTI_HES" in activities:
             inners.append(_ProfilerCuptiHes(**kwargs))
         if current_platform.is_out_of_tree():
@@ -428,27 +500,46 @@ class _ProfilerCuptiHes(_ProfilerConcreteBase):
         from sglang.srt.observability.cupti_hes import get_cupti_hes_collector
 
         self.collector = get_cupti_hes_collector()
-        self.collector.start(
-            max_records=envs.SGLANG_CUPTI_HES_MAX_RECORDS.get(),
-            request_hes=True,
-            allow_fallback=envs.SGLANG_CUPTI_HES_FALLBACK_SOFTWARE.get(),
-        )
+        local_err: Optional[str] = None
+        started_locally = False
+        try:
+            self.collector.start(
+                max_records=envs.SGLANG_CUPTI_HES_MAX_RECORDS.get(),
+                request_hes=True,
+                allow_fallback=envs.SGLANG_CUPTI_HES_FALLBACK_SOFTWARE.get(),
+            )
+            started_locally = True
+        except Exception as exc:
+            local_err = f"TP-{get_parallel().tp_rank} start failed: {exc}"
+
+        all_errs = self._gather_rank_errors(local_err)
+        if all_errs:
+            if started_locally:
+                try:
+                    self.collector.stop(sync_cuda=False)
+                except Exception:
+                    logger.warning(
+                        "Failed to roll back CUPTI HES capture after rank error",
+                        exc_info=True,
+                    )
+            raise RuntimeError("; ".join(all_errs))
 
     def stop(self):
-        Path(self.output_dir).mkdir(parents=True, exist_ok=True)
-        filename_parts = [self.profile_id, f"TP-{get_parallel().tp_rank}"]
-        if get_parallel().num_dp_ranks > 1:
-            filename_parts.append(f"DP-{get_parallel().dp_rank}")
-        if get_parallel().pp_size > 1:
-            filename_parts.append(f"PP-{get_parallel().pp_rank}")
-        if get_parallel().moe_ep_size > 1:
-            filename_parts.append(f"EP-{get_parallel().moe_ep_rank}")
-        stem = (
-            (self.output_prefix + "-" if self.output_prefix else "")
-            + "-".join(filename_parts)
-            + self.output_suffix
-        )
+        local_err: Optional[str] = None
         try:
+            Path(self.output_dir).mkdir(parents=True, exist_ok=True)
+            filename_parts = [self.profile_id, f"TP-{get_parallel().tp_rank}"]
+            if get_parallel().num_dp_ranks > 1:
+                filename_parts.append(f"DP-{get_parallel().dp_rank}")
+            if get_parallel().pp_size > 1:
+                filename_parts.append(f"PP-{get_parallel().pp_rank}")
+            if get_parallel().moe_ep_size > 1:
+                filename_parts.append(f"EP-{get_parallel().moe_ep_rank}")
+            stem = (
+                (self.output_prefix + "-" if self.output_prefix else "")
+                + "-".join(filename_parts)
+                + self.output_suffix
+            )
             snapshot = self.collector.stop()
             summary_path, steps_path = self.collector.export_snapshot(
                 snapshot,
@@ -459,9 +550,27 @@ class _ProfilerCuptiHes(_ProfilerConcreteBase):
             logger.info(
                 "CUPTI HES summary saved to %s (steps: %s)", summary_path, steps_path
             )
-        except Exception:
+        except Exception as exc:
+            local_err = f"TP-{get_parallel().tp_rank} stop/export failed: {exc}"
             logger.warning("Failed to stop/export CUPTI HES capture", exc_info=True)
         torch.distributed.barrier(self.cpu_group)
+        all_errs = self._gather_rank_errors(local_err)
+        if all_errs:
+            logger.error("CUPTI HES stop/export errors: %s", "; ".join(all_errs))
+
+    def _gather_rank_errors(self, local_err: Optional[str]) -> List[str]:
+        if (
+            self.cpu_group is not None
+            and torch.distributed.is_available()
+            and torch.distributed.is_initialized()
+        ):
+            world_size = torch.distributed.get_world_size(group=self.cpu_group)
+            gathered: List[Optional[str]] = [None] * world_size
+            torch.distributed.all_gather_object(
+                gathered, local_err, group=self.cpu_group
+            )
+            return [e for e in gathered if e]
+        return [local_err] if local_err else []
 
 
 class _ProfilerCudart(_ProfilerConcreteBase):
